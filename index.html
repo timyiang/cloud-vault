@@ -1,0 +1,1000 @@
+/**
+ * ============================================================================
+ * 公司內部檔案共用系統 — Google Apps Script 後端 API (Code.gs) [含員工註冊與檔案刪除]
+ * ============================================================================
+ */
+
+var CONFIG = {
+  DRIVE_FOLDER_ID: '1GvlCFviuHSaK2Tx3LgYw8tpAW8SEQrYC',
+  SPREADSHEET_ID: '1BYCHneT4F6sohRLcFRM766AqNJeLF4th5NHo5nXGmYg',
+  SHEETS: {
+    USERS: 'Users',
+    FILES: 'Files',
+    LOGS: 'Logs',
+  },
+  DOWNLOAD_MODE: 'base64',
+  REQUIRE_AUTH_TOKEN: true,
+  MANAGER_SEE_DEPT_FILES: true,
+  MAX_UPLOAD_MB: 25,
+  TOKEN_TTL_HOURS: 8,
+  TIMEZONE: 'Asia/Taipei',
+  REQUIRE_ADMIN_APPROVAL: true,
+  COMPANY_INVITE_CODE: '',
+};
+
+function getRuntimeConfig_() {
+  var props = PropertiesService.getScriptProperties();
+  return {
+    driveFolderId: props.getProperty('DRIVE_FOLDER_ID') || CONFIG.DRIVE_FOLDER_ID,
+    spreadsheetId: props.getProperty('SPREADSHEET_ID') || CONFIG.SPREADSHEET_ID,
+  };
+}
+
+// === Web App HTTP 入口 ===
+
+function doGet(e) {
+  try {
+    var action = e && e.parameter && e.parameter.action ? String(e.parameter.action) : 'health';
+    if (action === 'health') {
+      return jsonResponse_({
+        success: true,
+        service: 'Internal File Sharing API',
+        timestamp: formatTimestamp_(new Date()),
+        authTokenRequired: CONFIG.REQUIRE_AUTH_TOKEN,
+        downloadMode: CONFIG.DOWNLOAD_MODE,
+      });
+    }
+    return jsonResponse_({
+      success: false,
+      code: 'METHOD_NOT_ALLOWED',
+      message: '請使用 POST 傳送 JSON 請求。',
+    });
+  } catch (err) {
+    return jsonResponse_({
+      success: false,
+      code: 'INTERNAL_ERROR',
+      message: err && err.message ? err.message : '伺服器發生未知錯誤',
+    });
+  }
+}
+
+function doPost(e) {
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonResponse_({
+        success: false,
+        code: 'EMPTY_BODY',
+        message: '請求內容為空，請傳送有效的 JSON 字串。',
+      });
+    }
+
+    var body;
+    try {
+      body = JSON.parse(e.postData.contents);
+    } catch (parseErr) {
+      return jsonResponse_({
+        success: false,
+        code: 'INVALID_JSON',
+        message: 'JSON 格式錯誤，無法解析請求內容。',
+      });
+    }
+
+    var action = body.action ? String(body.action).trim() : '';
+    var payload = body.payload && typeof body.payload === 'object' ? body.payload : body;
+    var token = body.token || payload.token || '';
+
+    if (!action) {
+      return jsonResponse_({
+        success: false,
+        code: 'MISSING_ACTION',
+        message: '缺少必要參數 action。',
+      });
+    }
+
+    // 公開接口：登入、新員工註冊
+    if (action === 'login') {
+      return jsonResponse_(login(payload.username, payload.password));
+    }
+
+    if (action === 'register') {
+      return jsonResponse_(registerEmployee(payload));
+    }
+
+    // 其餘受保護 API：驗證 Token
+    var verifiedUser = null;
+    if (CONFIG.REQUIRE_AUTH_TOKEN) {
+      verifiedUser = verifySessionToken_(token);
+      if (!verifiedUser) {
+        return jsonResponse_({
+          success: false,
+          code: 'UNAUTHORIZED',
+          message: '登入憑證無效或已過期，請重新登入。',
+        });
+      }
+    }
+
+    switch (action) {
+      case 'getFiles': {
+        var targetUserId = verifiedUser ? verifiedUser.userId : payload.userId;
+        var targetDept = verifiedUser ? verifiedUser.department : payload.department;
+        var targetRole = verifiedUser ? verifiedUser.role : payload.role;
+        return jsonResponse_(getFiles(targetUserId, targetDept, targetRole));
+      }
+
+      case 'uploadFile': {
+        var uploaderId = verifiedUser ? verifiedUser.userId : payload.uploaderId;
+        return jsonResponse_(
+          uploadFile(
+            payload.base64Data,
+            payload.fileName,
+            payload.mimeType,
+            uploaderId,
+            payload.allowedUsers,
+            payload.isEncrypted,
+            payload.filePassword
+          )
+        );
+      }
+
+      case 'downloadFile': {
+        var downloaderId = verifiedUser ? verifiedUser.userId : payload.userId;
+        return jsonResponse_(
+          downloadFile(payload.fileId, downloaderId, payload.inputPassword)
+        );
+      }
+
+      case 'deleteFile': {
+        var deleterId = verifiedUser ? verifiedUser.userId : payload.userId;
+        return jsonResponse_(deleteFile(payload.fileId, deleterId));
+      }
+
+      case 'listUsers': {
+        return jsonResponse_(listUsersForAdmin(verifiedUser));
+      }
+
+      case 'updateUserStatus': {
+        return jsonResponse_(
+          updateUserStatusByAdmin(verifiedUser, payload.targetUserId, payload.newStatus, payload.newRole)
+        );
+      }
+
+      default:
+        return jsonResponse_({
+          success: false,
+          code: 'UNKNOWN_ACTION',
+          message: '不支援的操作指令：' + action,
+        });
+    }
+  } catch (err) {
+    return jsonResponse_({
+      success: false,
+      code: 'INTERNAL_ERROR',
+      message: err && err.message ? err.message : '伺服器執行失敗',
+    });
+  }
+}
+
+function jsonResponse_(data) {
+  return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(
+    ContentService.MimeType.JSON
+  );
+}
+
+// === 刪除檔案 API ===
+
+function canUserDeleteFile_(file, user) {
+  if (!file || !user) return false;
+  var roleLower = String(user.role || '').trim().toLowerCase();
+  if (roleLower === 'admin') return true;
+  return String(file.uploaderId || '').trim().toLowerCase() === String(user.userId || '').trim().toLowerCase();
+}
+
+function deleteFile(fileId, userId) {
+  var cleanFileId = String(fileId || '').trim();
+  var cleanUserId = String(userId || '').trim();
+
+  if (!cleanFileId || !cleanUserId) {
+    return { success: false, code: 'MISSING_PARAMETERS', message: '缺少必要參數 fileId 或 userId。' };
+  }
+
+  var caller = findUserById_(cleanUserId);
+  if (!caller || String(caller.status).toLowerCase() !== 'active') {
+    return { success: false, code: 'UNAUTHORIZED', message: '員工身分無效或已停用。' };
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var sheet = getSheet_(CONFIG.SHEETS.FILES);
+    var values = sheet.getDataRange().getValues();
+    var targetRowIndex = -1;
+    var targetRecord = null;
+
+    for (var i = 1; i < values.length; i++) {
+      var row = values[i];
+      if (!row[0]) continue;
+      if (String(row[0]).trim() === cleanFileId || String(row[1]).trim() === cleanFileId) {
+        targetRowIndex = i + 1;
+        targetRecord = {
+          fileId: String(row[0] || '').trim(),
+          driveFileId: String(row[1] || '').trim(),
+          fileName: String(row[2] || '').trim(),
+          uploaderId: String(row[5] || '').trim(),
+          status: String(row[13] || 'Active').trim(),
+        };
+        break;
+      }
+    }
+
+    if (!targetRecord || targetRowIndex === -1) {
+      appendLog_(caller.userId, caller.username, 'DELETE_FAILED', cleanFileId, '', 'FAILED', '找不到指定的檔案');
+      return { success: false, code: 'FILE_NOT_FOUND', message: '找不到指定的檔案。' };
+    }
+
+    if (String(targetRecord.status).toLowerCase() === 'deleted') {
+      return { success: false, code: 'ALREADY_DELETED', message: '此檔案已被刪除。' };
+    }
+
+    if (!canUserDeleteFile_(targetRecord, caller)) {
+      appendLog_(
+        caller.userId,
+        caller.username,
+        'DELETE_DENIED',
+        targetRecord.fileId,
+        targetRecord.fileName,
+        'DENIED',
+        '非檔案上傳者或管理員，無權刪除'
+      );
+      return {
+        success: false,
+        code: 'FORBIDDEN',
+        message: '僅檔案上傳者本人或系統管理員可刪除此檔案。',
+      };
+    }
+
+    // 將對應的 Drive 檔案移至垃圾桶（不直接永久刪除，保留復原空間）
+    var trashedNote = '已標記 Deleted';
+    if (targetRecord.driveFileId) {
+      try {
+        var driveFile = DriveApp.getFileById(targetRecord.driveFileId);
+        driveFile.setTrashed(true);
+        trashedNote = '已標記 Deleted 並移至雲端硬碟垃圾桶';
+      } catch (driveErr) {
+        trashedNote = '已標記 Deleted（雲端硬碟檔案已不存在或無法移動：' + driveErr.message + '）';
+      }
+    }
+
+    // 更新 Files 分頁第 14 欄（狀態）為 Deleted
+    sheet.getRange(targetRowIndex, 14).setValue('Deleted');
+
+    appendLog_(
+      caller.userId,
+      caller.username,
+      'DELETE_SUCCESS',
+      targetRecord.fileId,
+      targetRecord.fileName,
+      'SUCCESS',
+      trashedNote
+    );
+
+    return {
+      success: true,
+      message: '檔案已刪除（已移至雲端硬碟垃圾桶）',
+      fileId: targetRecord.fileId,
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// === 新員工註冊 API ===
+
+function registerEmployee(payload) {
+  var userId = String(payload.userId || '').trim().toUpperCase();
+  var username = String(payload.username || '').trim();
+  var plainPassword = String(payload.password || '');
+  var name = String(payload.name || '').trim();
+  var email = String(payload.email || '').trim();
+  var department = String(payload.department || '').trim();
+  var inviteCode = String(payload.inviteCode || '').trim();
+
+  if (!userId || !username || !plainPassword || !name || !department) {
+    return {
+      success: false,
+      code: 'MISSING_FIELDS',
+      message: '請完整填寫員工編號、登入帳號、密碼、姓名與所屬部門。',
+    };
+  }
+
+  if (!/^[a-zA-Z0-9_.-]{3,30}$/.test(username)) {
+    return {
+      success: false,
+      code: 'INVALID_USERNAME',
+      message: '登入帳號需為 3～30 碼英數字或底線。',
+    };
+  }
+
+  if (plainPassword.length < 6) {
+    return {
+      success: false,
+      code: 'WEAK_PASSWORD',
+      message: '登入密碼長度至少需為 6 個字元。',
+    };
+  }
+
+  if (CONFIG.COMPANY_INVITE_CODE && inviteCode !== CONFIG.COMPANY_INVITE_CODE) {
+    appendLog_(userId, username, 'REGISTER_FAILED', '', '', 'DENIED', '邀請碼錯誤');
+    return {
+      success: false,
+      code: 'INVALID_INVITE_CODE',
+      message: '公司註冊邀請碼不正確，請向管理員索取。',
+    };
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var users = getAllUsers_();
+    for (var i = 0; i < users.length; i++) {
+      if (users[i].userId.toLowerCase() === userId.toLowerCase()) {
+        return {
+          success: false,
+          code: 'DUPLICATE_USER_ID',
+          message: '此員工編號已被註冊，請確認或聯繫管理員。',
+        };
+      }
+      if (users[i].username.toLowerCase() === username.toLowerCase()) {
+        return {
+          success: false,
+          code: 'DUPLICATE_USERNAME',
+          message: '此登入帳號已被使用，請改用其他帳號名稱。',
+        };
+      }
+    }
+
+    var salt = generateSalt_();
+    var hash = hashPassword_(plainPassword, salt);
+    var initialStatus = CONFIG.REQUIRE_ADMIN_APPROVAL ? 'Pending' : 'Active';
+
+    var sheet = getSheet_(CONFIG.SHEETS.USERS);
+    sheet.appendRow([
+      sanitizeSheetCell_(userId),
+      sanitizeSheetCell_(username),
+      hash,
+      salt,
+      sanitizeSheetCell_(name),
+      sanitizeSheetCell_(email),
+      sanitizeSheetCell_(department),
+      'Staff',
+      initialStatus,
+    ]);
+
+    appendLog_(
+      userId,
+      username,
+      'REGISTER_SUCCESS',
+      '',
+      '',
+      'SUCCESS',
+      '部門：' + department + ' / 初始狀態：' + initialStatus
+    );
+
+    return {
+      success: true,
+      requireApproval: CONFIG.REQUIRE_ADMIN_APPROVAL,
+      message: CONFIG.REQUIRE_ADMIN_APPROVAL
+        ? '註冊申請已送出！請通知管理員核准帳號後即可登入。'
+        : '註冊成功！您現在可以使用新帳號登入系統。',
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// === 管理員：員工列表與核准/停用 API ===
+
+function listUsersForAdmin(caller) {
+  if (!caller || String(caller.role || '').toLowerCase() !== 'admin') {
+    return {
+      success: false,
+      code: 'FORBIDDEN',
+      message: '僅系統管理員可檢視員工清單。',
+    };
+  }
+
+  var users = getAllUsers_();
+  var safeUsers = users.map(function (u) {
+    return {
+      userId: u.userId,
+      username: u.username,
+      name: u.name,
+      email: u.email,
+      department: u.department,
+      role: u.role,
+      status: u.status,
+    };
+  });
+
+  return {
+    success: true,
+    users: safeUsers,
+  };
+}
+
+function updateUserStatusByAdmin(caller, targetUserId, newStatus, newRole) {
+  if (!caller || String(caller.role || '').toLowerCase() !== 'admin') {
+    return {
+      success: false,
+      code: 'FORBIDDEN',
+      message: '僅系統管理員可變更員工狀態或角色。',
+    };
+  }
+
+  var target = String(targetUserId || '').trim().toLowerCase();
+  if (!target) {
+    return { success: false, message: '缺少目標員工編號。' };
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var sheet = getSheet_(CONFIG.SHEETS.USERS);
+    var values = sheet.getDataRange().getValues();
+    for (var i = 1; i < values.length; i++) {
+      if (String(values[i][0] || '').trim().toLowerCase() === target) {
+        if (newRole) {
+          sheet.getRange(i + 1, 8).setValue(sanitizeSheetCell_(newRole));
+        }
+        if (newStatus) {
+          sheet.getRange(i + 1, 9).setValue(sanitizeSheetCell_(newStatus));
+        }
+        appendLog_(
+          caller.userId,
+          caller.username,
+          'ADMIN_UPDATE_USER',
+          '',
+          '',
+          'SUCCESS',
+          '目標：' + values[i][0] + ' / 狀態：' + (newStatus || values[i][8]) + ' / 角色：' + (newRole || values[i][7])
+        );
+        return { success: true, message: '已更新員工帳號設定。' };
+      }
+    }
+    return { success: false, message: '找不到指定的員工編號。' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// === 登入、檔案存取核心函式 ===
+
+function login(username, password) {
+  var cleanUser = String(username || '').trim();
+  var rawPass = String(password || '');
+
+  if (!cleanUser || !rawPass) {
+    return {
+      success: false,
+      code: 'MISSING_CREDENTIALS',
+      message: '請輸入帳號與密碼。',
+    };
+  }
+
+  var users = getAllUsers_();
+  var matched = null;
+  for (var i = 0; i < users.length; i++) {
+    if (String(users[i].username).toLowerCase() === cleanUser.toLowerCase()) {
+      matched = users[i];
+      break;
+    }
+  }
+
+  if (!matched) {
+    appendLog_('', cleanUser, 'LOGIN_FAILED', '', '', 'DENIED', '帳號不存在');
+    return {
+      success: false,
+      code: 'INVALID_CREDENTIALS',
+      message: '帳號或密碼錯誤。',
+    };
+  }
+
+  var statusLower = String(matched.status).toLowerCase();
+  if (statusLower === 'pending') {
+    appendLog_(matched.userId, matched.username, 'LOGIN_FAILED', '', '', 'DENIED', '帳號待管理員審核');
+    return {
+      success: false,
+      code: 'ACCOUNT_PENDING',
+      message: '您的註冊帳號尚在審核中，請聯繫系統管理員開通。',
+    };
+  }
+
+  if (statusLower !== 'active') {
+    appendLog_(matched.userId, matched.username, 'LOGIN_FAILED', '', '', 'DENIED', '帳號已停用');
+    return {
+      success: false,
+      code: 'ACCOUNT_DISABLED',
+      message: '此員工帳號目前為停用狀態，請聯繫系統管理員。',
+    };
+  }
+
+  var passwordValid = verifyPassword_(rawPass, matched.passwordHash, matched.passwordSalt);
+  if (!passwordValid) {
+    appendLog_(matched.userId, matched.username, 'LOGIN_FAILED', '', '', 'DENIED', '密碼錯誤');
+    return {
+      success: false,
+      code: 'INVALID_CREDENTIALS',
+      message: '帳號或密碼錯誤。',
+    };
+  }
+
+  var tokenInfo = createSessionToken_(matched);
+  appendLog_(matched.userId, matched.username, 'LOGIN_SUCCESS', '', '', 'SUCCESS', '員工登入成功');
+
+  return {
+    success: true,
+    message: '登入成功',
+    user: {
+      userId: matched.userId,
+      username: matched.username,
+      name: matched.name,
+      email: matched.email,
+      department: matched.department,
+      role: matched.role,
+    },
+    token: tokenInfo.token,
+    expiresAt: tokenInfo.expiresAt,
+  };
+}
+
+function getFiles(userId, department, role) {
+  var cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) {
+    return { success: false, code: 'MISSING_USER_ID', message: '缺少員工編號 (userId)。' };
+  }
+
+  var dbUser = findUserById_(cleanUserId);
+  if (!dbUser || String(dbUser.status).toLowerCase() !== 'active') {
+    return { success: false, code: 'USER_NOT_FOUND', message: '查無此有效員工帳號或帳號已停用。' };
+  }
+
+  var effectiveUser = {
+    userId: dbUser.userId,
+    username: dbUser.username,
+    department: dbUser.department || String(department || '').trim(),
+    role: dbUser.role || String(role || 'Staff').trim(),
+  };
+
+  var allFiles = getAllFiles_();
+  var visibleFiles = [];
+
+  for (var i = 0; i < allFiles.length; i++) {
+    var file = allFiles[i];
+    if (String(file.status).toLowerCase() === 'deleted') continue;
+
+    if (canUserAccessFile_(file, effectiveUser)) {
+      visibleFiles.push({
+        fileId: file.fileId,
+        fileName: file.fileName,
+        mimeType: file.mimeType,
+        fileSize: file.fileSize,
+        uploaderId: file.uploaderId,
+        uploaderName: file.uploaderName,
+        department: file.department,
+        allowedUsers: file.allowedUsers,
+        isEncrypted: file.isEncrypted,
+        uploadedAt: file.uploadedAt,
+      });
+    }
+  }
+
+  visibleFiles.sort(function (a, b) {
+    return String(b.uploadedAt).localeCompare(String(a.uploadedAt));
+  });
+
+  return { success: true, total: visibleFiles.length, files: visibleFiles };
+}
+
+function uploadFile(base64Data, fileName, mimeType, uploaderId, allowedUsers, isEncrypted, filePassword) {
+  var uploader = findUserById_(String(uploaderId || '').trim());
+  if (!uploader || String(uploader.status).toLowerCase() !== 'active') {
+    return { success: false, code: 'UNAUTHORIZED_UPLOADER', message: '上傳者身分無效或已停用。' };
+  }
+
+  var safeFileName = sanitizeFileName_(fileName);
+  if (!safeFileName) {
+    return { success: false, code: 'INVALID_FILENAME', message: '請提供有效的檔案名稱。' };
+  }
+
+  var cleanedBase64 = stripDataUrlPrefix_(String(base64Data || '').trim());
+  if (!cleanedBase64) {
+    return { success: false, code: 'EMPTY_FILE', message: '檔案內容不可為空。' };
+  }
+
+  var estimatedBytes = Math.floor((cleanedBase64.length * 3) / 4);
+  var maxBytes = CONFIG.MAX_UPLOAD_MB * 1024 * 1024;
+  if (estimatedBytes > maxBytes) {
+    return { success: false, code: 'FILE_TOO_LARGE', message: '檔案超過系統上限（最大 ' + CONFIG.MAX_UPLOAD_MB + ' MB）。' };
+  }
+
+  var encryptedFlag = toBoolean_(isEncrypted);
+  var filePasswordSalt = '';
+  var filePasswordHash = '';
+  if (encryptedFlag) {
+    var rawFilePass = String(filePassword || '');
+    if (rawFilePass.length < 4) {
+      return { success: false, code: 'WEAK_FILE_PASSWORD', message: '已啟用檔案加密，請設定至少 4 個字元的存取密碼。' };
+    }
+    filePasswordSalt = generateSalt_();
+    filePasswordHash = hashPassword_(rawFilePass, filePasswordSalt);
+  }
+
+  var normalizedAllowed = normalizeAllowedUsers_(allowedUsers);
+  var resolvedMime = String(mimeType || '').trim() || 'application/octet-stream';
+
+  var bytes;
+  try {
+    bytes = Utilities.base64Decode(cleanedBase64);
+  } catch (decodeErr) {
+    return { success: false, code: 'INVALID_BASE64', message: 'Base64 檔案編碼格式不正確。' };
+  }
+
+  var runtimeCfg = getRuntimeConfig_();
+  var folder = DriveApp.getFolderById(runtimeCfg.driveFolderId);
+  var blob = Utilities.newBlob(bytes, resolvedMime, safeFileName);
+  var driveFile = folder.createFile(blob);
+
+  var fileId = 'FILE-' + Utilities.getUuid().slice(0, 8).toUpperCase();
+  var nowStr = formatTimestamp_(new Date());
+  var actualSize = driveFile.getSize();
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    var sheet = getSheet_(CONFIG.SHEETS.FILES);
+    sheet.appendRow([
+      fileId,
+      driveFile.getId(),
+      sanitizeSheetCell_(safeFileName),
+      sanitizeSheetCell_(resolvedMime),
+      actualSize,
+      uploader.userId,
+      sanitizeSheetCell_(uploader.name),
+      sanitizeSheetCell_(uploader.department),
+      sanitizeSheetCell_(normalizedAllowed),
+      encryptedFlag,
+      filePasswordHash,
+      filePasswordSalt,
+      nowStr,
+      'Active',
+    ]);
+  } finally {
+    lock.releaseLock();
+  }
+
+  appendLog_(
+    uploader.userId,
+    uploader.username,
+    'UPLOAD_SUCCESS',
+    fileId,
+    safeFileName,
+    'SUCCESS',
+    '加密：' + (encryptedFlag ? '是' : '否') + ' / 權限：' + normalizedAllowed
+  );
+
+  return {
+    success: true,
+    message: '檔案上傳成功',
+    file: {
+      fileId: fileId,
+      fileName: safeFileName,
+      mimeType: resolvedMime,
+      fileSize: actualSize,
+      uploaderId: uploader.userId,
+      uploaderName: uploader.name,
+      department: uploader.department,
+      allowedUsers: normalizedAllowed,
+      isEncrypted: encryptedFlag,
+      uploadedAt: nowStr,
+    },
+  };
+}
+
+function downloadFile(fileId, userId, inputPassword) {
+  var cleanFileId = String(fileId || '').trim();
+  var cleanUserId = String(userId || '').trim();
+
+  if (!cleanFileId || !cleanUserId) {
+    return { success: false, code: 'MISSING_PARAMETERS', message: '缺少必要參數 fileId 或 userId。' };
+  }
+
+  var user = findUserById_(cleanUserId);
+  if (!user || String(user.status).toLowerCase() !== 'active') {
+    appendLog_(cleanUserId, '', 'DOWNLOAD_DENIED', cleanFileId, '', 'DENIED', '無效或已停用員工');
+    return { success: false, code: 'UNAUTHORIZED', message: '員工身分無效或已停用。' };
+  }
+
+  var fileRecord = findFileById_(cleanFileId);
+  if (!fileRecord || String(fileRecord.status).toLowerCase() === 'deleted') {
+    appendLog_(user.userId, user.username, 'DOWNLOAD_FAILED', cleanFileId, '', 'FAILED', '檔案不存在或已刪除');
+    return { success: false, code: 'FILE_NOT_FOUND', message: '找不到指定的檔案或檔案已移除。' };
+  }
+
+  if (!canUserAccessFile_(fileRecord, user)) {
+    appendLog_(user.userId, user.username, 'DOWNLOAD_DENIED_PERMISSION', fileRecord.fileId, fileRecord.fileName, 'DENIED', '無此檔案存取權限');
+    return { success: false, code: 'FORBIDDEN', message: '您沒有權限下載此檔案。' };
+  }
+
+  if (fileRecord.isEncrypted) {
+    var suppliedPass = String(inputPassword || '');
+    if (!suppliedPass) {
+      return { success: false, code: 'PASSWORD_REQUIRED', message: '此檔案受密碼保護，請輸入檔案密碼後再下載。' };
+    }
+
+    var passOk = verifyPassword_(suppliedPass, fileRecord.filePasswordHash, fileRecord.filePasswordSalt);
+    if (!passOk) {
+      appendLog_(user.userId, user.username, 'DOWNLOAD_DENIED_PASSWORD', fileRecord.fileId, fileRecord.fileName, 'DENIED', '檔案密碼比對失敗');
+      return { success: false, code: 'INVALID_FILE_PASSWORD', message: '檔案密碼不正確，請重新確認。' };
+    }
+  }
+
+  var driveFile;
+  try {
+    driveFile = DriveApp.getFileById(fileRecord.driveFileId);
+  } catch (driveErr) {
+    appendLog_(user.userId, user.username, 'DOWNLOAD_FAILED', fileRecord.fileId, fileRecord.fileName, 'FAILED', 'Drive 檔案讀取失敗：' + driveErr.message);
+    return { success: false, code: 'DRIVE_FILE_MISSING', message: '無法從 Google Drive 取得檔案，可能已被手動刪除。' };
+  }
+
+  var response = {
+    success: true,
+    message: '驗證通過，已準備檔案下載資料',
+    fileId: fileRecord.fileId,
+    fileName: fileRecord.fileName,
+    mimeType: fileRecord.mimeType || driveFile.getMimeType(),
+    fileSize: driveFile.getSize(),
+  };
+
+  if (CONFIG.DOWNLOAD_MODE === 'base64' || CONFIG.DOWNLOAD_MODE === 'both') {
+    response.base64Data = Utilities.base64Encode(driveFile.getBlob().getBytes());
+  }
+
+  if (CONFIG.DOWNLOAD_MODE === 'link' || CONFIG.DOWNLOAD_MODE === 'both') {
+    response.downloadUrl = 'https://drive.google.com/uc?export=download&id=' + driveFile.getId();
+  }
+
+  appendLog_(user.userId, user.username, 'DOWNLOAD_SUCCESS', fileRecord.fileId, fileRecord.fileName, 'SUCCESS', '模式：' + CONFIG.DOWNLOAD_MODE + (fileRecord.isEncrypted ? '（已通過密碼驗證）' : ''));
+  return response;
+}
+
+// === 工具與資料存取函式 ===
+
+function canUserAccessFile_(file, user) {
+  var userRole = String(user.role || '').trim().toLowerCase();
+  var userDept = String(user.department || '').trim().toLowerCase();
+  var userId = String(user.userId || '').trim().toLowerCase();
+  var username = String(user.username || '').trim().toLowerCase();
+
+  if (userRole === 'admin') return true;
+  if (String(file.uploaderId || '').trim().toLowerCase() === userId) return true;
+  if (CONFIG.MANAGER_SEE_DEPT_FILES && userRole === 'manager' && userDept && String(file.department || '').trim().toLowerCase() === userDept) return true;
+
+  var rawRule = String(file.allowedUsers || '').trim();
+  if (!rawRule) return false;
+
+  var tokens = rawRule.split(/[,;、\r\n]+/);
+  for (var i = 0; i < tokens.length; i++) {
+    var entry = tokens[i].trim();
+    if (!entry) continue;
+    var lower = entry.toLowerCase();
+    if (lower === 'all' || lower === '*') return true;
+    if (lower.indexOf('dept:') === 0) {
+      var targetDept = lower.slice(5).trim();
+      if (targetDept && targetDept === userDept) return true;
+      continue;
+    }
+    if (lower.indexOf('role:') === 0) {
+      var targetRole = lower.slice(5).trim();
+      if (targetRole && targetRole === userRole) return true;
+      continue;
+    }
+    if (lower === userId || (username && lower === username)) return true;
+  }
+  return false;
+}
+
+function generateSalt_() {
+  return Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 16);
+}
+
+function hashPassword_(plainText, salt) {
+  var current = salt + ':' + plainText;
+  for (var i = 0; i < 1000; i++) {
+    var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, current, Utilities.Charset.UTF_8);
+    current = bytesToHex_(digest);
+  }
+  return current;
+}
+
+function verifyPassword_(plainText, storedHash, salt) {
+  if (!storedHash || !salt) return false;
+  return timingSafeEqual_(hashPassword_(String(plainText || ''), String(salt)), String(storedHash));
+}
+
+function timingSafeEqual_(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function createSessionToken_(user) {
+  var expiresMs = Date.now() + CONFIG.TOKEN_TTL_HOURS * 60 * 60 * 1000;
+  var payloadObj = { uid: user.userId, usr: user.username, exp: expiresMs };
+  var payloadB64 = Utilities.base64EncodeWebSafe(JSON.stringify(payloadObj));
+  var sigBytes = Utilities.computeHmacSha256Signature(payloadB64, getTokenSecret_());
+  var sigB64 = Utilities.base64EncodeWebSafe(sigBytes);
+  return { token: payloadB64 + '.' + sigB64, expiresAt: formatTimestamp_(new Date(expiresMs)) };
+}
+
+function verifySessionToken_(token) {
+  if (!token || typeof token !== 'string') return null;
+  var parts = token.split('.');
+  if (parts.length !== 2) return null;
+  var expectedBytes = Utilities.computeHmacSha256Signature(parts[0], getTokenSecret_());
+  if (!timingSafeEqual_(parts[1], Utilities.base64EncodeWebSafe(expectedBytes))) return null;
+  try {
+    var jsonStr = Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString();
+    var payload = JSON.parse(jsonStr);
+    if (!payload || !payload.uid || !payload.exp || Date.now() > Number(payload.exp)) return null;
+    var dbUser = findUserById_(payload.uid);
+    if (!dbUser || String(dbUser.status).toLowerCase() !== 'active') return null;
+    return dbUser;
+  } catch (err) {
+    return null;
+  }
+}
+
+function getTokenSecret_() {
+  var props = PropertiesService.getScriptProperties();
+  var secret = props.getProperty('TOKEN_SECRET');
+  if (!secret) {
+    secret = Utilities.getUuid() + '-' + Utilities.getUuid() + '-' + Date.now();
+    props.setProperty('TOKEN_SECRET', secret);
+  }
+  return secret;
+}
+
+function getSheet_(sheetName) {
+  var runtimeCfg = getRuntimeConfig_();
+  var ss = SpreadsheetApp.openById(runtimeCfg.spreadsheetId);
+  var sheet = ss.getSheetByName(sheetName);
+  if (!sheet) throw new Error('找不到工作表：' + sheetName);
+  return sheet;
+}
+
+function getAllUsers_() {
+  var sheet = getSheet_(CONFIG.SHEETS.USERS);
+  var values = sheet.getDataRange().getValues();
+  if (values.length <= 1) return [];
+  var list = [];
+  for (var i = 1; i < values.length; i++) {
+    var row = values[i];
+    if (!row[0] && !row[1]) continue;
+    list.push({
+      userId: String(row[0] || '').trim(),
+      username: String(row[1] || '').trim(),
+      passwordHash: String(row[2] || '').trim(),
+      passwordSalt: String(row[3] || '').trim(),
+      name: String(row[4] || '').trim(),
+      email: String(row[5] || '').trim(),
+      department: String(row[6] || '').trim(),
+      role: String(row[7] || 'Staff').trim(),
+      status: String(row[8] || 'Active').trim(),
+    });
+  }
+  return list;
+}
+
+function findUserById_(userId) {
+  var target = String(userId || '').trim().toLowerCase();
+  var users = getAllUsers_();
+  for (var i = 0; i < users.length; i++) {
+    if (users[i].userId.toLowerCase() === target) return users[i];
+  }
+  return null;
+}
+
+function getAllFiles_() {
+  var sheet = getSheet_(CONFIG.SHEETS.FILES);
+  var values = sheet.getDataRange().getValues();
+  if (values.length <= 1) return [];
+  var list = [];
+  for (var i = 1; i < values.length; i++) {
+    var row = values[i];
+    if (!row[0]) continue;
+    list.push({
+      fileId: String(row[0] || '').trim(),
+      driveFileId: String(row[1] || '').trim(),
+      fileName: String(row[2] || '').trim(),
+      mimeType: String(row[3] || '').trim(),
+      fileSize: Number(row[4] || 0),
+      uploaderId: String(row[5] || '').trim(),
+      uploaderName: String(row[6] || '').trim(),
+      department: String(row[7] || '').trim(),
+      allowedUsers: String(row[8] || '').trim(),
+      isEncrypted: toBoolean_(row[9]),
+      filePasswordHash: String(row[10] || '').trim(),
+      filePasswordSalt: String(row[11] || '').trim(),
+      uploadedAt: formatMaybeDate_(row[12]),
+      status: String(row[13] || 'Active').trim(),
+    });
+  }
+  return list;
+}
+
+function appendLog_(userId, username, action, fileId, fileName, status, detail) {
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var sheet = getSheet_(CONFIG.SHEETS.LOGS);
+    var logId = 'LOG-' + Utilities.getUuid().slice(0, 8).toUpperCase();
+    sheet.appendRow([
+      logId,
+      formatTimestamp_(new Date()),
+      sanitizeSheetCell_(String(userId || '')),
+      sanitizeSheetCell_(String(username || '')),
+      sanitizeSheetCell_(String(action || '')),
+      sanitizeSheetCell_(String(fileId || '')),
+      sanitizeSheetCell_(String(fileName || '')),
+      sanitizeSheetCell_(String(status || '')),
+      sanitizeSheetCell_(String(detail || '')),
+    ]);
+  } catch (err) {
+    Logger.log('寫入 Logs 失敗：' + err.message);
+  } finally {
+    try { lock.releaseLock(); } catch (ignore) {}
+  }
+}
+
+function normalizeAllowedUsers_(allowedUsers) {
+  if (Array.isArray(allowedUsers)) {
+    return allowedUsers.map(function (item) { return String(item || '').trim(); }).filter(Boolean).join(',');
+  }
+  return String(allowedUsers || '').trim() || 'ALL';
+}
+
+function stripDataUrlPrefix_(data) {
+  var commaIdx = data.indexOf(',');
+  if (data.indexOf('data:') === 0 && commaIdx !== -1) return data.slice(commaIdx + 1);
+  return data;
+}
+
+function sanitizeFileName_(name) {
+  return String(name || '').replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/^\.+/, '').trim().slice(0, 180);
+}
+
+function sanitizeSheetCell_(val) {
+  var str = String(val || '');
+  return /^[=+\-@]/.test(str) ? "'" + str : str;
+}
+
+function toBoolean_(val) {
+  if (typeof val === 'boolean') return val;
+  var s = String(val || '').trim().toLowerCase();
+  return s === 'true' || s === '1' || s === 'yes' || s === '是';
+}
+
+function bytesToHex_(bytes) {
+  return bytes.map(function (b) {
+    var v = (b < 0 ? b + 256 : b).toString(16);
+    return v.length === 1 ? '0' + v : v;
+  }).join('');
+}
+
+function formatTimestamp_(date) {
+  return Utilities.formatDate(date, CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
+}
+
+function formatMaybeDate_(val) {
+  return val instanceof Date ? formatTimestamp_(val) : String(val || '').trim();
+}
